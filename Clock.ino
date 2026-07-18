@@ -6,7 +6,7 @@
 // ---- Controls ----
 // Joystick X (editing)     : switch between the two fields being edited (hour/minute, timer min/sec)
 // Joystick X (not editing) : adjust display + LED brightness together
-// Joystick Y (any screen)  : switch screen  Clock -> Stopwatch -> Timer -> ...
+// Joystick Y (any screen)  : switch screen  Clock -> Stopwatch -> Timer -> Temperature -> ...
 // Rotary encoder (editing) : adjust hour/minute/timer value
 // Encoder click   : Clock: enter/advance time-set. Stopwatch: start/pause/resume. Timer: set/start/pause/resume, ack alarm.
 // Joystick switch click     : reset (stopwatch/timer), only allowed while paused/idle.
@@ -54,7 +54,8 @@ const int JOY_LOW  = 300;
 const int JOY_HIGH = 700;
 
 // ---- Screens ----
-enum Screen { SCR_CLOCK, SCR_STOPWATCH, SCR_TIMER };
+enum Screen { SCR_CLOCK, SCR_STOPWATCH, SCR_TIMER, SCR_TEMP };
+const int NUM_SCREENS = 4;
 Screen screen = SCR_CLOCK;
 
 unsigned long lastScreenMove = 0;
@@ -184,6 +185,7 @@ const uint8_t GLYPH_r = 0x50;  // lowercase r
 const uint8_t GLYPH_C = 0x39;  // uppercase C
 const uint8_t GLYPH_L = 0x38;  // uppercase L
 const uint8_t GLYPH_o = 0x5C;  // lowercase o
+const uint8_t GLYPH_DEGREE = 0x63;  // ° — segments A+B+F+G, an enclosed square at the digit's top
 const uint8_t GLYPH_BLANK = 0x00;
 
 // ---- DS3231 alarm registers used as restart-surviving state ----
@@ -292,10 +294,13 @@ void loop() {
   ButtonEvent encEvt = readButtonEvent(encBtn, ENC_SW);
   ButtonEvent joyEvt = readButtonEvent(joyBtn, JOY_SW);
 
+  // Frequency (1500 vs 800 Hz) only matters on a passive buzzer/speaker — an active
+  // buzzer has its own fixed pitch and ignores it, so these are kept clearly apart by
+  // duration too (short tick vs a distinctly longer buzz), audible on either type.
   if (encEvt == BTN_CLICK || joyEvt == BTN_CLICK) tone(SPEAKER_PIN, 1500, 30);
   if (joyEvt == BTN_LONG) {
     ledsEnabled = !ledsEnabled;
-    tone(SPEAKER_PIN, 800, 60);
+    tone(SPEAKER_PIN, 800, 150);
   }
 
   checkJoystickX();   // brightness, or field-switch while editing
@@ -306,6 +311,7 @@ void loop() {
     case SCR_CLOCK:     updateClock(encEvt);            break;
     case SCR_STOPWATCH: updateStopwatch(encEvt, joyEvt); break;
     case SCR_TIMER:     updateTimer(encEvt, joyEvt);     break;
+    case SCR_TEMP:      updateTemp();                   break;
   }
 
   updateLeds();
@@ -324,10 +330,10 @@ void checkScreenSwitch() {
   int yVal = analogRead(JOY_VRY);
   if (millis() - lastScreenMove > screenRepeatDelay) {
     if (yVal > JOY_HIGH) {
-      screen = (Screen)((screen + 1) % 3);
+      screen = (Screen)((screen + 1) % NUM_SCREENS);
       lastScreenMove = millis();
     } else if (yVal < JOY_LOW) {
-      screen = (Screen)((screen + 2) % 3);
+      screen = (Screen)((screen + NUM_SCREENS - 1) % NUM_SCREENS);
       lastScreenMove = millis();
     }
   }
@@ -748,6 +754,20 @@ void drawTimerAlarm() {
   }
 }
 
+// ================= TEMPERATURE =================
+// DS3231's built-in sensor, read via its own I2C registers (RTClib exposes it as
+// getTemperature()). It's a passive readout screen — no click/edit behavior — and
+// the sensor itself only actually updates roughly every 64s per the DS3231 datasheet,
+// so don't expect it to visibly move faster than that regardless of how often we poll it.
+void updateTemp() {
+  float tempC = rtc.getTemperature();
+  int tempWhole = (int)round(tempC);
+
+  display.showNumberDec(tempWhole, false, 2, 0);  // positions 0-1: the number, right-aligned
+  uint8_t segs[2] = {GLYPH_DEGREE, GLYPH_C};
+  display.setSegments(segs, 2, 2);                // position 2: °, position 3: C
+}
+
 // ---------------- BUTTON: DEBOUNCE + CLICK/LONG-PRESS ----------------
 ButtonEvent readButtonEvent(ButtonTracker &bt, int pin) {
   bool reading = digitalRead(pin);
@@ -794,6 +814,7 @@ void updateLeds() {
     case SCR_CLOCK:     ledsClockAnim();     break;
     case SCR_STOPWATCH: ledsStopwatchAnim(); break;
     case SCR_TIMER:     ledsTimerAnim();     break;
+    case SCR_TEMP:      ledsTempAnim();      break;
   }
   FastLED.show();
 }
@@ -844,5 +865,15 @@ void ledsTimerAnim() {
     default: // TMR_IDLE, TMR_CHOOSE_MODE, TMR_SET_MIN, TMR_SET_SEC, TMR_SET_ALARM_HOUR, TMR_SET_ALARM_MIN
       fill_solid(leds, NUM_LEDS, CRGB(0, 0, 20));
       break;
+  }
+}
+
+void ledsTempAnim() {
+  float tempC = rtc.getTemperature();
+  CRGB color = (tempC < 18) ? CRGB::Blue : (tempC < 26) ? CRGB::Green : CRGB::Red;
+  uint8_t b = beatsin8(10, 40, 180);
+  for (int i = 0; i < NUM_LEDS; i++) {
+    leds[i] = color;
+    leds[i].nscale8_video(b);
   }
 }

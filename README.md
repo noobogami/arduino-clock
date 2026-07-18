@@ -1,8 +1,8 @@
 # Clock
 
 Arduino-based multi-function clock built around a TM1637 4-digit display, a
-DS3231 RTC, a joystick, a rotary encoder, and 3 WS2812 status LEDs. Three
-screens: **Clock**, **Stopwatch**, **Timer**.
+DS3231 RTC, a joystick, a rotary encoder, and 3 WS2812 status LEDs. Four
+screens: **Clock**, **Stopwatch**, **Timer**, **Temperature**.
 
 ## Hardware
 
@@ -12,7 +12,7 @@ screens: **Clock**, **Stopwatch**, **Timer**.
 - 2-axis analog joystick module
 - Rotary encoder module (KY-040 style, with push-button)
 - 3× WS2812 / NeoPixel LEDs
-- Speaker or piezo buzzer (a simple magnetic speaker works via a ~100Ω series resistor)
+- Speaker, passive piezo buzzer, or active (polarized, `+`/`-`) buzzer — see wiring notes below, they're not all wired the same way
 
 ## Wiring diagram
 
@@ -33,19 +33,55 @@ screens: **Clock**, **Stopwatch**, **Timer**.
 | RTC SDA | `A4` | hardware I2C (fixed on Uno/Nano) |
 | RTC SCL | `A5` | hardware I2C (fixed on Uno/Nano) |
 | LED data | `D2` | pre-wired; do not move |
-| Speaker | `D9` | through a ~100Ω series resistor to GND — a plain speaker has much lower impedance than a piezo buzzer, so it needs current limiting to avoid overloading the pin |
+| Speaker/buzzer | `D9` | see below — wiring depends on which of the three you have |
+
+## Speaker/buzzer wiring
+
+`D9` is driven with `tone()`/`noTone()`, but exactly how to wire it depends on
+which of these you have:
+
+- **Plain magnetic speaker** (low impedance, not polarized): `D9` → ~100Ω
+  series resistor → one lead, other lead → GND. The resistor is required —
+  a speaker draws far more current than the pin is rated for without it.
+- **Passive piezo buzzer** (not polarized, no `+`/`-` marking): `D9` → one
+  lead, other lead → GND, no resistor needed — piezo elements have very high
+  impedance and draw negligible current either way.
+- **Active buzzer** (has its own oscillator, marked `+`/`-`, polarized):
+  `D9` → `+`, GND → `-`. No series resistor (or at most a small ~22–33Ω one)
+  — the ~100Ω value that suits a speaker would starve an active buzzer of
+  voltage. Getting the polarity backward just means silence, not damage, on
+  most modules.
+
+One behavioral note if you're on an active buzzer: it has its own fixed
+pitch, so it doesn't matter what frequency `tone()` asks for — the click,
+long-press, and alarm feedback are kept distinguishable by **duration**
+(short tick vs. a clearly longer buzz vs. continuous alarm repeat) rather
+than by pitch, so it still works, just without the tonal variety a passive
+buzzer or speaker would give you.
 
 ## Controls
 
 - **Joystick X** (not editing): adjust display **and** LED brightness together (0-7, same slider).
 - **Joystick X** (editing a value): switch between the two fields being edited — hour/minute on the Clock screen, minutes/seconds on the Timer screen.
-- **Joystick Y** (any screen): switch screen, Clock → Stopwatch → Timer → ...
+- **Joystick Y** (any screen): switch screen, Clock → Stopwatch → Timer → Temperature → ...
 - **Joystick switch click**: reset stopwatch/timer, only while paused/idle.
 - **Joystick switch long-press**: toggle the LED status animations on/off (any screen).
 - **Rotary encoder** (while editing a value): adjust hour/minute or timer minutes/seconds.
 - **Encoder click**: Clock — enter/advance time-set. Stopwatch — start/pause/resume. Timer — set/start/pause/resume, ack alarm.
-- **Button feedback**: every click (encoder or joystick switch) plays a short 1.5kHz beep; the joystick long-press plays a lower 800Hz beep.
+- **Button feedback**: every click (encoder or joystick switch) plays a short beep; the joystick long-press plays a clearly longer one (see the wiring note above re: pitch vs. duration on active buzzers).
 - **Timer done**: fires regardless of which screen is active — the display auto-switches to the Timer screen (so the flashing alarm and LED animation are actually visible, not just audible) and the speaker beeps at 2kHz until acknowledged with an encoder click, from the Timer screen or any other.
+
+## Temperature screen
+
+Reads the DS3231's built-in temperature sensor, rounds to the nearest whole
+degree, and shows it across all 4 digits as e.g. `23°C` — the last two
+positions are hand-built glyphs, not real characters (see `GLYPH_DEGREE`/
+`GLYPH_C` in `Clock.ino`); the degree symbol is the classic 7-segment trick
+of lighting the top four segments (A+B+F+G) to form a small enclosed square.
+Purely a readout — no click/edit behavior. The LEDs tint blue/green/red for cold/comfortable/hot.
+Note the DS3231 only actually updates its temperature reading roughly every
+64 seconds internally (per its datasheet), so don't expect the display to
+visibly change faster than that.
 
 ## Timer: Duration or Clock-time alarm
 
@@ -79,7 +115,7 @@ mirrored into those registers:
   (`DS3231_A2_Minute` mode: matches hour:minute only — Alarm2 has no seconds
   field in hardware).
 
-On boot, [setup()](Clock/Clock.ino:214) checks whether either alarm is armed
+On boot, [setup()](Clock.ino:224) checks whether either alarm is armed
 (by reading the DS3231 control register's A1IE/A2IE bits directly over I2C —
 see `alarmEnabled()`), and if so reconstructs remaining/elapsed time from
 real wall-clock time instead of resetting to zero.
@@ -109,7 +145,7 @@ and guess direction" approach is prone to jitter), the firmware drives the
 AVR's pin-change interrupts directly (`PCICR`/`PCMSK2`, `ISR(PCINT2_vect)`),
 which work on nearly any pin. CLK (`D3`) and DT (`D7`) both live on PORTD, so
 they share one interrupt vector. See the comments in
-[Clock/Clock.ino](Clock/Clock.ino) near `ENC_TABLE` for the decode table.
+[Clock.ino](Clock.ino) near `ENC_TABLE` for the decode table.
 
 ## Libraries required
 
@@ -122,6 +158,6 @@ Install via the Arduino Library Manager:
 
 ## Building / uploading
 
-1. Open `Clock/Clock.ino` in the Arduino IDE.
+1. Open `Clock.ino` in the Arduino IDE.
 2. Select board **Arduino Uno** or **Arduino Nano** and the correct port.
 3. Upload.
