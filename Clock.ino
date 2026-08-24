@@ -46,16 +46,46 @@
 #define NUM_LEDS    3
 #define SPEAKER_PIN 9   // speaker/buzzer, through a ~100ohm series resistor to GND
 
+// ---- LED matrix (separate strip from the 3-LED status strip above) ----
+#define MATRIX_LED_PIN 8   // adjust to match actual wiring
+#define GRID_W 16
+#define GRID_H 8
+#define MATRIX_NUM_LEDS (GRID_W * GRID_H)
+
+// Physical LED driver index (1-based) for each (row, col) position in the grid.
+// Eight 4x4 panels, 2 rows x 4 cols. Chain order (per panel, left-to-right
+// then right-to-left, a continuous serpentine): bottom row 1->2->3->4 (left
+// to right), then up to the top row 5->6->7->8 (right to left, ending
+// top-left). Panels 1-6 are the original wiring; panels 4 (bottom-right) and
+// 5 (top-right) are the two newly added panels — their internal snake
+// pattern is inferred from the other panels in their row (all 3 original
+// bottom panels share one identical pattern, all 3 original top panels
+// share the mirrored one, zero exceptions), not directly confirmed. If
+// anything lights up in the wrong spot, re-verify with a per-LED test.
+const uint8_t LED_MAP[GRID_H][GRID_W] = {
+  {125,126,127,128, 109,110,111,112,  93, 94, 95, 96,  77, 78, 79, 80},
+  {124,123,122,121, 108,107,106,105,  92, 91, 90, 89,  76, 75, 74, 73},
+  {117,118,119,120, 101,102,103,104,  85, 86, 87, 88,  69, 70, 71, 72},
+  {116,115,114,113, 100, 99, 98, 97,  84, 83, 82, 81,  68, 67, 66, 65},
+  {  1,  2,  3,  4,  17, 18, 19, 20,  33, 34, 35, 36,  49, 50, 51, 52},
+  {  8,  7,  6,  5,  24, 23, 22, 21,  40, 39, 38, 37,  56, 55, 54, 53},
+  {  9, 10, 11, 12,  25, 26, 27, 28,  41, 42, 43, 44,  57, 58, 59, 60},
+  { 16, 15, 14, 13,  32, 31, 30, 29,  48, 47, 46, 45,  64, 63, 62, 61}
+};
+
 RTC_DS3231 rtc;
 TM1637Display display(CLK_PIN, DIO_PIN);
 CRGB leds[NUM_LEDS];
+CRGB matrixLeds[MATRIX_NUM_LEDS];
+
+#define XY(x, y) (LED_MAP[(y)][(x)] - 1)  // LED_MAP is 1-based
 
 const int JOY_LOW  = 300;
 const int JOY_HIGH = 700;
 
 // ---- Screens ----
-enum Screen { SCR_CLOCK, SCR_STOPWATCH, SCR_TIMER, SCR_TEMP };
-const int NUM_SCREENS = 4;
+enum Screen { SCR_CLOCK, SCR_STOPWATCH, SCR_TIMER, SCR_TEMP, SCR_ANIMATION };
+const int NUM_SCREENS = 5;
 Screen screen = SCR_CLOCK;
 
 unsigned long lastScreenMove = 0;
@@ -66,6 +96,12 @@ enum ClockMode { CLK_RUN, CLK_SET_HOUR, CLK_SET_MINUTE };
 ClockMode clockMode = CLK_RUN;
 int setHour = 0;
 int setMinute = 0;
+
+// ---- Animation screen state ----
+// Rotary encoder is otherwise unused on this screen (no value to set here),
+// so it browses between effects instead — rotate to switch, no click needed.
+enum AnimEffect { ANIM_FIRE, ANIM_PLASMA, ANIM_TWINKLE, ANIM_CHASE, NUM_ANIM_EFFECTS };
+AnimEffect animEffect = ANIM_FIRE;
 
 // ---- Stopwatch state ----
 enum StopwatchMode { SW_IDLE, SW_RUNNING, SW_PAUSED };
@@ -133,6 +169,14 @@ const unsigned long longPressThreshold = 700;
 
 enum ButtonEvent { BTN_NONE, BTN_CLICK, BTN_LONG };
 
+// Explicit prototypes: Arduino's auto-prototype scanner fails to pick these up
+// on its own (breaks on something earlier in the sketch), so loop()'s calls to
+// them below get "not declared in this scope" without these.
+void updateClock(ButtonEvent evt);
+void updateStopwatch(ButtonEvent evt, ButtonEvent joyEvt);
+void updateTimer(ButtonEvent evt, ButtonEvent joyEvt);
+void updateAnimationScreen();
+
 // ---- LED animation timing ----
 unsigned long lastLedUpdate = 0;
 const unsigned long ledUpdateInterval = 10;
@@ -173,6 +217,15 @@ int readEncoderDelta() {
 // ---- LED brightness (follows the same 0-7 slider as the display) ----
 uint8_t ledBrightnessFor(int b) {
   return map(b, 0, 7, 0, 255);
+}
+
+// ---- Edit-mode LED breathing ----
+// The TM1637 can only hard on/off blink a field while it's being edited, but the
+// addressable LEDs can fade smoothly, so edit-mode LED animations use this instead
+// of hard-blinking in lockstep with the display. 20 bpm -> ~3s per full cycle, slow
+// enough to read as a breathing fade rather than a flicker.
+uint8_t editBreathBrightness() {
+  return beatsin8(60, 0, 180);
 }
 
 // ---- 7-segment letter glyphs, for the Timer's Duration/Clock mode picker ----
@@ -236,16 +289,43 @@ void setup() {
   display.setBrightness(brightness);
 
   FastLED.addLeds<NEOPIXEL, LED_PIN>(leds, NUM_LEDS);
+  FastLED.addLeds<NEOPIXEL, MATRIX_LED_PIN>(matrixLeds, MATRIX_NUM_LEDS);
   FastLED.setBrightness(ledBrightnessFor(brightness));
   fill_solid(leds, NUM_LEDS, CRGB::Black);
+  fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Black);
   FastLED.show();
+
+  // Give the power rail and I2C bus a moment to settle before talking to the
+  // RTC — right after a rough power reconnect, VCC can still be ramping and
+  // an I2C transaction during that window can read back corrupted register
+  // values (garbled date/time) even though the RTC chip itself is fine.
+  delay(50);
 
   if (!rtc.begin()) {
     Serial.println("Couldn't find RTC!");
     while (1) delay(10);
   }
   if (rtc.lostPower()) {
+    // This only fires if the RTC's own oscillator-stop flag is set — meaning
+    // it lost its own time reference (dead/missing/poorly-contacted backup
+    // battery), not just a normal Arduino power cycle. There's no way to
+    // recover the real time from here, only a plausible-looking guess (the
+    // moment this sketch was compiled, which is stale by however long it's
+    // been since). Rather than silently trusting that guess, flash an
+    // unmistakable "the clock was just reset, go fix it" warning instead of
+    // quietly showing a wrong-but-normal-looking time.
     rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    uint8_t dashes[] = {SEG_G, SEG_G, SEG_G, SEG_G};
+    for (int i = 0; i < 8; i++) {
+      display.setSegments(dashes, 4, 0);
+      fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Red);
+      FastLED.show();
+      delay(250);
+      display.clear();
+      fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Black);
+      FastLED.show();
+      delay(250);
+    }
   }
 
   // Resume Timer from Alarm1 if it was actively running when we last reset/lost power.
@@ -312,6 +392,7 @@ void loop() {
     case SCR_STOPWATCH: updateStopwatch(encEvt, joyEvt); break;
     case SCR_TIMER:     updateTimer(encEvt, joyEvt);     break;
     case SCR_TEMP:      updateTemp();                   break;
+    case SCR_ANIMATION: updateAnimationScreen();         break;
   }
 
   updateLeds();
@@ -768,6 +849,29 @@ void updateTemp() {
   display.setSegments(segs, 2, 2);                // position 2: °, position 3: C
 }
 
+// ================= ANIMATION =================
+// Pure ambient screen, no clock/timer function of its own — just eye candy
+// on the matrix. The TM1637 keeps showing the real time here too (same
+// blink pattern as the Clock screen), so it's still a working clock even
+// while this is up.
+void updateAnimationScreen() {
+  int delta = readEncoderDelta();
+  if (delta != 0) {
+    int idx = ((int)animEffect + delta) % NUM_ANIM_EFFECTS;
+    if (idx < 0) idx += NUM_ANIM_EFFECTS;
+    animEffect = (AnimEffect)idx;
+  }
+
+  DateTime now = rtc.now();
+  if (millis() - lastBlink >= 500) {
+    lastBlink = millis();
+    colonOn = !colonOn;
+  }
+  int timeValue = now.hour() * 100 + now.minute();
+  uint8_t colonMask = colonOn ? 0b01000000 : 0;
+  display.showNumberDecEx(timeValue, colonMask, true);
+}
+
 // ---------------- BUTTON: DEBOUNCE + CLICK/LONG-PRESS ----------------
 ButtonEvent readButtonEvent(ButtonTracker &bt, int pin) {
   bool reading = digitalRead(pin);
@@ -806,15 +910,17 @@ void updateLeds() {
 
   if (!ledsEnabled) {
     fill_solid(leds, NUM_LEDS, CRGB::Black);
+    fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Black);
     FastLED.show();
     return;
   }
 
   switch (screen) {
-    case SCR_CLOCK:     ledsClockAnim();     break;
-    case SCR_STOPWATCH: ledsStopwatchAnim(); break;
-    case SCR_TIMER:     ledsTimerAnim();     break;
-    case SCR_TEMP:      ledsTempAnim();      break;
+    case SCR_CLOCK:     ledsClockAnim();     matrixClockAnim();     break;
+    case SCR_STOPWATCH: ledsStopwatchAnim(); matrixStopwatchAnim(); break;
+    case SCR_TIMER:     ledsTimerAnim();     matrixTimerAnim();     break;
+    case SCR_TEMP:      ledsTempAnim();      matrixTempAnim();      break;
+    case SCR_ANIMATION: ledsClockAnim();     matrixAnimationScreen(); break;
   }
   FastLED.show();
 }
@@ -875,5 +981,451 @@ void ledsTempAnim() {
   for (int i = 0; i < NUM_LEDS; i++) {
     leds[i] = color;
     leds[i].nscale8_video(b);
+  }
+}
+
+// ---------------- LED MATRIX ANIMATIONS ----------------
+// Same per-screen dispatch as the status strip above, driven off the same state,
+// just rendered onto the 12x8 grid via XY(). Each screen gets a different style
+// so they're easy to compare by just switching screens (joystick Y).
+
+// 4 packed digits blurred together, thin analog hands scattered into dots, and
+// a ring dial all missed — the matrix does better with one bold, unambiguous
+// shape at a time. Back to 2 digits (HH, then MM), but filling almost the
+// whole grid, flat single-color per page (no rainbow competing for attention),
+// and transitioning with a hard top-to-bottom "split-flap" wipe instead of a
+// soft fade — reads like an airport departure board flipping over.
+void plotDot(int x, int y, CRGB color) {
+  if (x >= 0 && x < GRID_W && y >= 0 && y < GRID_H) {
+    matrixLeds[XY(x, y)] = color;
+  }
+}
+
+// Big bold single-letter mode identifiers for Stopwatch ("S") and Timer
+// ("T") — shown at idle, before there's any meaningful duration to display
+// yet. Deliberately one big letter rather than an abbreviation: multi-letter
+// words ("dUr", "CLo") already turned out cramped at 3px-per-letter, so
+// identity markers get the opposite treatment — one letter, full 7-column
+// width, maximally bold and unambiguous.
+const uint8_t BIG_LETTER_S[8] = {0b1111111,0b1000000,0b1000000,0b1111111,0b0000001,0b0000001,0b0000001,0b1111111};
+const uint8_t BIG_LETTER_T[8] = {0b1111111,0b0001000,0b0001000,0b0001000,0b0001000,0b0001000,0b0001000,0b0001000};
+
+void drawBigLetter(const uint8_t glyph[8], CRGB color) {
+  int x0 = (GRID_W - 7) / 2;
+  for (int row = 0; row < 8; row++) {
+    uint8_t bits = glyph[row];
+    for (int col = 0; col < 7; col++) {
+      if (bits & (1 << (6 - col))) plotDot(x0 + col, row, color);
+    }
+  }
+}
+
+// 5x7 digit font, one row per byte, bits 4..0 = columns 0..4 (bit4 = leftmost).
+const uint8_t DIGIT_FONT[10][7] = {
+  {0b01110,0b10001,0b10011,0b10101,0b11001,0b10001,0b01110}, // 0
+  {0b00100,0b01100,0b00100,0b00100,0b00100,0b00100,0b01110}, // 1
+  {0b01110,0b10001,0b00001,0b00010,0b00100,0b01000,0b11111}, // 2
+  {0b11111,0b00010,0b00100,0b00010,0b00001,0b10001,0b01110}, // 3
+  {0b00010,0b00110,0b01010,0b10010,0b11111,0b00010,0b00010}, // 4
+  {0b11111,0b10000,0b11110,0b00001,0b00001,0b10001,0b01110}, // 5
+  {0b00110,0b01000,0b10000,0b11110,0b10001,0b10001,0b01110}, // 6
+  {0b11111,0b00001,0b00010,0b00100,0b01000,0b01000,0b01000}, // 7
+  {0b01110,0b10001,0b10001,0b01110,0b10001,0b10001,0b01110}, // 8
+  {0b01110,0b10001,0b10001,0b01111,0b00001,0b00010,0b01100}, // 9
+};
+
+void drawDigit(int x0, int y0, int digit, CRGB color) {
+  if (digit < 0 || digit > 9) return;
+  for (int row = 0; row < 7; row++) {
+    uint8_t bits = DIGIT_FONT[digit][row];
+    for (int col = 0; col < 5; col++) {
+      if (bits & (1 << (4 - col))) plotDot(x0 + col, row, color);
+    }
+  }
+}
+
+// Compact 3-wide digit font, 8 rows tall (fills the grid's full height):
+// row0 top bar, rows1-2 upper verticals, rows3-4 middle bar (2 rows thick to
+// stay visually balanced against the verticals), rows5-6 lower verticals,
+// row7 bottom bar. One row per byte, bits 2..0 = columns 0..2 (bit2 = left).
+const uint8_t DIGIT_FONT_3x8[10][8] = {
+  {0b111,0b101,0b101,0b101,0b101,0b101,0b101,0b111}, // 0
+  {0b010,0b110,0b010,0b010,0b010,0b010,0b010,0b111}, // 1
+  {0b111,0b001,0b001,0b001,0b111,0b100,0b100,0b111}, // 2
+  {0b111,0b001,0b001,0b001,0b111,0b001,0b001,0b111}, // 3
+  {0b101,0b101,0b101,0b101,0b111,0b001,0b001,0b001}, // 4
+  {0b111,0b100,0b100,0b100,0b111,0b001,0b001,0b111}, // 5
+  {0b111,0b100,0b100,0b100,0b111,0b101,0b101,0b111}, // 6
+  {0b111,0b001,0b001,0b010,0b010,0b010,0b100,0b100}, // 7
+  {0b111,0b101,0b101,0b101,0b111,0b101,0b101,0b111}, // 8
+  {0b111,0b101,0b101,0b101,0b111,0b001,0b001,0b111}, // 9
+};
+
+void drawDigit3(int x0, int y0, int digit, CRGB color) {
+  if (digit < 0 || digit > 9) return;
+  for (int row = 0; row < 8; row++) {
+    uint8_t bits = DIGIT_FONT_3x8[digit][row];
+    for (int col = 0; col < 3; col++) {
+      if (bits & (1 << (2 - col))) plotDot(x0 + col, y0 + row, color);
+    }
+  }
+}
+
+// Split-flap wipe for the 3x8 digits: rows above wipeRow show newDigit, rows
+// at/below still show oldDigit.
+void drawDigit3Wiped(int x0, int oldDigit, int newDigit, int wipeRow, CRGB color) {
+  for (int row = 0; row < 8; row++) {
+    int d = (row < wipeRow) ? newDigit : oldDigit;
+    if (d < 0 || d > 9) continue;
+    uint8_t bits = DIGIT_FONT_3x8[d][row];
+    for (int col = 0; col < 3; col++) {
+      if (bits & (1 << (2 - col))) plotDot(x0 + col, row, color);
+    }
+  }
+}
+
+// Draws one digit slot mid-wipe, given the flip's elapsed time.
+void drawSlot3(int x0, int oldDigit, int newDigit, unsigned long elapsed, unsigned long wipeMs, CRGB color) {
+  if (oldDigit == newDigit || elapsed >= wipeMs) {
+    drawDigit3(x0, 0, newDigit, color);
+  } else {
+    int wipeRow = map(elapsed, 0, wipeMs, 0, 8);
+    drawDigit3Wiped(x0, oldDigit, newDigit, wipeRow, color);
+  }
+}
+
+// Tracks one digit slot's change history. `settled` mirrors the live value
+// and updates the instant a change is detected (so the same change is never
+// detected twice); `wipeFrom` is a separate snapshot, frozen at whatever
+// `settled` was the moment a change was detected, and stays frozen for the
+// rest of that flip since `settled` won't differ from the live value again
+// until a real subsequent change. drawSlot3 animates wipeFrom -> newDigit
+// based on elapsed time alone, so once wipeMs has passed it's just drawing
+// newDigit anyway — nothing here needs to "notice" the flip finishing.
+void updateFlipSlot(int newDigit, int &settled, int &wipeFrom, unsigned long &flipStart, unsigned long t) {
+  if (newDigit != settled) {
+    wipeFrom = settled;
+    settled = newDigit;
+    flipStart = t;
+  }
+}
+
+// Shows two 2-digit fields simultaneously — 4 digits total, each flipping
+// independently the instant its own value changes — instead of alternating
+// between them a page at a time. Only fits now that the grid is wide enough:
+// 3+1+3 (field A, digit gap) + 2 (field gap) + 3+1+3 (field B) = 16 columns
+// exactly. Caller owns the per-slot state arrays (index order: aTens, aOnes,
+// bTens, bOnes) so each screen that uses this keeps its own independent
+// flip history.
+void drawFlipQuad(int aTens, int aOnes, int bTens, int bOnes, CRGB colorA, CRGB colorB,
+                   int settled[4], int wipeFrom[4], unsigned long flipStart[4]) {
+  unsigned long t = millis();
+  const unsigned long wipeMs = 350;
+  int values[4] = {aTens, aOnes, bTens, bOnes};
+  for (int i = 0; i < 4; i++) {
+    updateFlipSlot(values[i], settled[i], wipeFrom[i], flipStart[i], t);
+  }
+
+  int x0 = (GRID_W - 16) / 2;
+  int xs[4] = {x0, x0 + 4, x0 + 9, x0 + 13};
+  CRGB colors[4] = {colorA, colorA, colorB, colorB};
+  for (int i = 0; i < 4; i++) {
+    drawSlot3(xs[i], wipeFrom[i], values[i], t - flipStart[i], wipeMs, colors[i]);
+  }
+}
+
+// Small 3x8 letter set for Timer's "dUr "/"CLoC " mode picker — only the
+// letters actually needed, not a full alphabet. Same row/bit layout as the
+// digit fonts. Uppercase letters use the full 8 rows; lowercase (o, r) sit at
+// x-height (rows 3-7, matching how "o" already reads); "d" keeps its
+// ascender (rows 0-2) since real lowercase d does too.
+#define LETTER_BLANK 0
+#define LETTER_U 1
+#define LETTER_C 2
+#define LETTER_L 3
+#define LETTER_o 4
+#define LETTER_d 5
+#define LETTER_r 6
+const uint8_t LETTER_FONT_3x8[7][8] = {
+  {0b000,0b000,0b000,0b000,0b000,0b000,0b000,0b000}, // blank
+  {0b101,0b101,0b101,0b101,0b101,0b101,0b101,0b111}, // U
+  {0b111,0b100,0b100,0b100,0b100,0b100,0b100,0b111}, // C
+  {0b100,0b100,0b100,0b100,0b100,0b100,0b100,0b111}, // L
+  {0b000,0b000,0b000,0b111,0b101,0b101,0b101,0b111}, // o
+  {0b001,0b001,0b001,0b111,0b101,0b101,0b101,0b111}, // d
+  {0b000,0b000,0b000,0b110,0b100,0b100,0b100,0b100}, // r
+};
+
+void drawLetter3(int x0, int y0, int idx, CRGB color) {
+  if (idx < 0 || idx > 6) return;
+  for (int row = 0; row < 8; row++) {
+    uint8_t bits = LETTER_FONT_3x8[idx][row];
+    for (int col = 0; col < 3; col++) {
+      if (bits & (1 << (2 - col))) plotDot(x0 + col, y0 + row, color);
+    }
+  }
+}
+
+// Draws a 3-letter word with a blank gap between each (3+1+3+1+3 = 11
+// columns, centered) — packed edge-to-edge with no gap turned out just as
+// unreadable as it did for digits, so mode labels are trimmed to 3 letters
+// each ("dUr", "CLo") to leave room for the gaps.
+void drawWord3(const int letters[3], CRGB color) {
+  int x0 = (GRID_W - 11) / 2;
+  for (int i = 0; i < 3; i++) drawLetter3(x0 + i * 4, 0, letters[i], color);
+}
+
+// Real 24-hour HH:MM, all 4 digits at once — the 12-hour compaction trick
+// (narrow "1", single-digit hours) was only ever needed because the old
+// 12-column grid couldn't fit 4 full digits with gaps. At 16 columns it fits
+// exactly: 3+1+3 (HH, digit gap) + 2 (field gap) + 3+1+3 (MM) = 16.
+// While setting the clock (CLK_SET_HOUR/CLK_SET_MINUTE), unlike the TM1637
+// (which blanks the field not being edited), the LED matrix keeps both fields
+// visible: the field being edited breathes in/out via editBreathBrightness(),
+// while the other stays lit at a low, static brightness so it's still
+// readable without competing for attention.
+void matrixClockEditAnim() {
+  fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Black);
+
+  uint8_t breath = editBreathBrightness();
+  const uint8_t dimBrightness = 40;
+  bool editingHour = (clockMode == CLK_SET_HOUR);
+
+  bool isPM = setHour >= 12;
+  CRGB hourColor = isPM ? CHSV(200, 255, 230) : CHSV(30, 255, 230);  // PM blue/purple, AM amber
+  CRGB minColor  = CHSV(140, 255, 230);  // cyan
+  hourColor.nscale8_video(editingHour ? breath : dimBrightness);
+  minColor.nscale8_video(editingHour ? dimBrightness : breath);
+
+  int x0 = (GRID_W - 16) / 2;
+  drawDigit3(x0, 0, setHour / 10, hourColor);
+  drawDigit3(x0 + 4, 0, setHour % 10, hourColor);
+  drawDigit3(x0 + 9, 0, setMinute / 10, minColor);
+  drawDigit3(x0 + 13, 0, setMinute % 10, minColor);
+}
+
+void matrixClockAnim() {
+  if (clockMode == CLK_SET_HOUR || clockMode == CLK_SET_MINUTE) {
+    matrixClockEditAnim();
+    return;
+  }
+
+  fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Black);
+  DateTime now = rtc.now();
+
+  bool isPM = now.hour() >= 12;
+  CRGB hourColor = isPM ? CHSV(200, 255, 230) : CHSV(30, 255, 230);  // PM blue/purple, AM amber
+  CRGB minColor  = CHSV(140, 255, 230);  // cyan
+
+  static int settled[4] = {-1, -1, -1, -1};
+  static int wipeFrom[4] = {-1, -1, -1, -1};
+  static unsigned long flipStart[4] = {0, 0, 0, 0};
+  drawFlipQuad(now.hour() / 10, now.hour() % 10, now.minute() / 10, now.minute() % 10,
+               hourColor, minColor, settled, wipeFrom, flipStart);
+}
+
+// MM:SS shown simultaneously (4 digits fill the full 16-column width now, so
+// no leftover column/row is left for the border accent this used to have —
+// it was drawing right over the digits once they stopped leaving a gap).
+void matrixStopwatchAnim() {
+  fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Black);
+  if (swMode == SW_RUNNING || swMode == SW_PAUSED) {
+    unsigned long elapsed = swElapsedMs + (swMode == SW_RUNNING ? millis() - swStartMillis : 0);
+    int mm = (elapsed / 60000) % 100;
+    int ss = (elapsed / 1000) % 60;
+    static int settled[4] = {-1, -1, -1, -1};
+    static int wipeFrom[4] = {-1, -1, -1, -1};
+    static unsigned long flipStart[4] = {0, 0, 0, 0};
+    drawFlipQuad(mm / 10, mm % 10, ss / 10, ss % 10, CRGB(0, 200, 90), CRGB(0, 170, 255),
+                 settled, wipeFrom, flipStart);
+  } else {
+    // SW_IDLE: nothing meaningful to show yet (elapsed is always 0 here) —
+    // identify the screen instead.
+    drawBigLetter(BIG_LETTER_S, CRGB(0, 200, 90));
+  }
+}
+
+// MM:SS shown simultaneously, colored by urgency (green when there's plenty
+// of time, red as it runs low) — same green-to-red logic the old countdown
+// bar used. TMR_DONE keeps its rainbow firework flash; the setup/idle states
+// keep their ambient wash.
+// Mirrors drawTimerEdit()/drawAlarmEdit(): shows just the field being edited,
+// nothing else — no flip animation, since the TM1637 doesn't animate this
+// either, just blinks. The TM1637 can only hard on/off blink; the LED matrix
+// fades the digits in/out via editBreathBrightness() instead.
+void matrixTimerEditAnim(int value) {
+  fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Black);
+  uint8_t b = editBreathBrightness();
+  CRGB color = CRGB::White;
+  color.nscale8_video(b);
+  int x0 = (GRID_W - 11) / 2;
+  drawDigit(x0, 0, value / 10, color);
+  drawDigit(x0 + 6, 0, value % 10, color);
+}
+
+void matrixTimerAnim() {
+  fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Black);
+  switch (timerMode) {
+    case TMR_RUNNING:
+    case TMR_PAUSED: {
+      long remaining = (timerMode == TMR_RUNNING)
+        ? timerRemainingMs - (long)(millis() - timerLastMillis)
+        : timerRemainingMs;
+      if (remaining < 0) remaining = 0;
+      float frac = timerTotalMs > 0 ? (float)remaining / (float)timerTotalMs : 0;
+      uint8_t hue = frac * 96;  // 96=green, 0=red
+      int totalSec = remaining / 1000;
+      int mm = (totalSec / 60) % 100;
+      int ss = totalSec % 60;
+      CRGB color = CHSV(hue, 255, 220);
+      static int settled[4] = {-1, -1, -1, -1};
+      static int wipeFrom[4] = {-1, -1, -1, -1};
+      static unsigned long flipStart[4] = {0, 0, 0, 0};
+      drawFlipQuad(mm / 10, mm % 10, ss / 10, ss % 10, color, color, settled, wipeFrom, flipStart);
+      break;
+    }
+    case TMR_DONE: {
+      uint8_t hue = (millis() / 8) % 256;
+      bool on = (millis() / 150) % 2 == 0;
+      fill_solid(matrixLeds, MATRIX_NUM_LEDS, on ? CHSV(hue, 255, 255) : CRGB(0, 0, 0));
+      break;
+    }
+    case TMR_IDLE: {
+      // Identify the screen; the configured duration becomes visible once you
+      // actually start setting it (TMR_CHOOSE_MODE onward already shows it).
+      drawBigLetter(BIG_LETTER_T, CRGB(255, 140, 0));
+      break;
+    }
+    case TMR_CHOOSE_MODE: {
+      CRGB color = CRGB(200, 200, 200);
+      if (timerSetType == TMR_TYPE_DURATION) {
+        int word[3] = {LETTER_d, LETTER_U, LETTER_r};
+        drawWord3(word, color);
+      } else {
+        int word[3] = {LETTER_C, LETTER_L, LETTER_o};
+        drawWord3(word, color);
+      }
+      break;
+    }
+    case TMR_SET_MIN:
+      matrixTimerEditAnim(timerSetMin);
+      break;
+    case TMR_SET_SEC:
+      matrixTimerEditAnim(timerSetSec);
+      break;
+    case TMR_SET_ALARM_HOUR:
+      matrixTimerEditAnim(alarmHour);
+      break;
+    case TMR_SET_ALARM_MIN:
+      matrixTimerEditAnim(alarmMinute);
+      break;
+  }
+}
+
+// TM1637 shows the actual reading here ("23°C") — the old plasma wash never
+// showed the number at all, just an abstract color. Layout: tens at 0-2, a
+// blank gap at 3, ones at 4-6, a small 2x2 degree mark at 7-8, "C" at 9-11
+// (3+1+3+2+3 = 12). Still color-coded by temperature (blue/green/red), same
+// thresholds the old wash used, just applied to real digits now.
+void matrixTempAnim() {
+  fill_solid(matrixLeds, MATRIX_NUM_LEDS, CRGB::Black);
+  float tempC = rtc.getTemperature();
+  int tempWhole = (int)round(tempC);
+  int tens = tempWhole / 10;
+  int ones = tempWhole % 10;
+
+  CRGB color = (tempC < 18) ? CRGB(60, 100, 255) : (tempC < 26) ? CRGB(60, 220, 90) : CRGB(255, 70, 40);
+
+  int x0 = (GRID_W - 12) / 2;  // center the 12-column-wide readout
+  drawDigit3(x0, 0, tens, color);
+  drawDigit3(x0 + 4, 0, ones, color);
+
+  plotDot(x0 + 7, 0, color); plotDot(x0 + 8, 0, color);  // degree mark
+  plotDot(x0 + 7, 1, color); plotDot(x0 + 8, 1, color);
+
+  drawLetter3(x0 + 9, 0, LETTER_C, color);
+}
+
+// ================= ANIMATION =================
+// Four selectable effects (rotary encoder browses between them — see
+// updateAnimationScreen()). This screen used to be the Clock's own ambiance
+// before Clock became a real digit readout; now it's a dedicated home for
+// pure eye candy instead of competing with numbers for space.
+
+// Fire2012-style flame, run per-column (fire rises from the bottom row
+// upward): heat cools, diffuses upward, and randomly sparks at the bottom,
+// mapped through FastLED's black-red-orange-yellow-white heat palette. Runs
+// its own slower update pace (fireInterval) independent of the shared LED
+// refresh rate — at the normal ~10ms cadence the flame cooled/sparked too
+// fast and read as jittery flicker rather than a flame.
+#define FIRE_COOLING  60
+#define FIRE_SPARKING 130
+void matrixFireEffect() {
+  static unsigned long lastUpdate = 0;
+  static uint8_t heat[GRID_W][GRID_H];
+  const unsigned long fireInterval = 70;
+  if (millis() - lastUpdate < fireInterval) return;  // hold the last frame until due
+  lastUpdate = millis();
+
+  for (int x = 0; x < GRID_W; x++) {
+    for (int y = 0; y < GRID_H; y++) {
+      heat[x][y] = qsub8(heat[x][y], random8(0, ((FIRE_COOLING * 10) / GRID_H) + 2));
+    }
+    for (int y = 0; y <= GRID_H - 2; y++) {
+      uint8_t below1 = heat[x][y + 1];
+      uint8_t below2 = (y + 2 < GRID_H) ? heat[x][y + 2] : below1;
+      heat[x][y] = (below1 + below2 + below2) / 3;
+    }
+    if (random8() < FIRE_SPARKING) {
+      uint8_t y = GRID_H - 1;
+      heat[x][y] = qadd8(heat[x][y], random8(160, 255));
+    }
+    for (int y = 0; y < GRID_H; y++) {
+      matrixLeds[XY(x, y)] = HeatColor(heat[x][y]);
+    }
+  }
+}
+
+// Full-spectrum flowing color wash — Perlin noise driving hue directly
+// (not just a wobble around one base color), giving a slow aurora/lava-lamp
+// flow across the whole grid.
+void matrixPlasmaEffect() {
+  static uint16_t t = 0;
+  t += 4;
+  for (int y = 0; y < GRID_H; y++) {
+    for (int x = 0; x < GRID_W; x++) {
+      uint8_t n = inoise8(x * 24, y * 24, t);
+      matrixLeds[XY(x, y)] = CHSV(n, 255, 180 + (n >> 3));
+    }
+  }
+}
+
+// Random pixels spark to a bright random hue and fade out, like a starfield.
+void matrixTwinkleEffect() {
+  for (int i = 0; i < MATRIX_NUM_LEDS; i++) {
+    matrixLeds[i].nscale8(200);  // fade the whole grid down a little each frame
+  }
+  if (random8() < 80) {
+    matrixLeds[XY(random8(GRID_W), random8(GRID_H))] = CHSV(random8(), 200, 255);
+  }
+}
+
+// Diagonal rainbow band scrolling across the grid.
+void matrixChaseEffect() {
+  uint8_t t = millis() / 10;
+  for (int y = 0; y < GRID_H; y++) {
+    for (int x = 0; x < GRID_W; x++) {
+      matrixLeds[XY(x, y)] = CHSV(t + x * 8 + y * 8, 255, 200);
+    }
+  }
+}
+
+void matrixAnimationScreen() {
+  switch (animEffect) {
+    case ANIM_FIRE:    matrixFireEffect();    break;
+    case ANIM_PLASMA:  matrixPlasmaEffect();  break;
+    case ANIM_TWINKLE: matrixTwinkleEffect(); break;
+    case ANIM_CHASE:   matrixChaseEffect();   break;
+    case NUM_ANIM_EFFECTS: break;  // not a real value, just the enum's count
   }
 }
